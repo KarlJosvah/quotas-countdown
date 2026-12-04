@@ -22,6 +22,7 @@
 #include <shlobj.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
@@ -83,7 +84,10 @@ static HINSTANCE g_hInst;
 static HWND      g_hwnd, g_list, g_search, g_count, g_btnNew, g_btnEdit, g_btnDel;
 static std::wstring g_filter;          // lower-cased search text
 static std::vector<int> g_view;        // list row -> index in g_items (rows hidden by the filter are absent)
-static HFONT     g_font;
+static HFONT     g_font, g_fontGauge;
+static HWND      g_gauge, g_tip;                 // circular gauge (bottom right) and its tooltip
+static int       g_gRef = -1, g_gTotal = -1;     // cached stats: refreshed / total
+static wchar_t   g_gaugeTip[64];
 static HICON     g_iconBig, g_iconSmall;
 static NOTIFYICONDATAW g_nid;
 static bool      g_topmost = false;
@@ -354,6 +358,109 @@ static void RefreshRow(int row, int64_t now) {
     }
 }
 
+
+// ------------------------------------------------------- refreshed-ratio gauge (bottom right)
+// Anti-aliased thin ring drawn in software (4x4 supersampling) into a DIB: no GDI+ needed.
+static void DrawRing(HDC dc, int x, int y, int size, double frac, COLORREF bg, COLORREF track, COLORREF arc) {
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = size; bi.bmiHeader.biHeight = -size;      // top-down
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib || !bits) { if (dib) DeleteObject(dib); return; }
+    uint32_t* px = (uint32_t*)bits;
+
+    const double PI = 3.14159265358979323846;
+    double c = size / 2.0, ro = c - 0.5, th = std::max(2.0, (double)S(3)), ri = ro - th, rm = (ro + ri) / 2, ht = th / 2;
+    frac = std::min(1.0, std::max(0.0, frac));
+    double sweep = frac * 2 * PI;
+    double sx0 = 0, sy0 = -rm;                                         // arc start (12 o'clock), relative to centre
+    double ex0 = rm * std::sin(sweep), ey0 = -rm * std::cos(sweep);    // arc end
+    const int N = 4;
+    for (int iy = 0; iy < size; ++iy) {
+        for (int ix = 0; ix < size; ++ix) {
+            int sr = 0, sg = 0, sb = 0;
+            for (int j = 0; j < N; ++j) for (int i = 0; i < N; ++i) {
+                double X = ix + (i + 0.5) / N - c, Y = iy + (j + 0.5) / N - c;
+                double d = std::sqrt(X * X + Y * Y);
+                COLORREF col = bg;
+                if (d <= ro && d >= ri) {
+                    col = track;
+                    double a = std::atan2(X, -Y); if (a < 0) a += 2 * PI;          // 0 at the top, clockwise
+                    if (frac >= 1.0 || (frac > 0 && a <= sweep)) col = arc;
+                }
+                if (frac > 0 && frac < 1) {                                        // round caps
+                    double d1 = (X - sx0) * (X - sx0) + (Y - sy0) * (Y - sy0);
+                    double d2 = (X - ex0) * (X - ex0) + (Y - ey0) * (Y - ey0);
+                    if (d1 <= ht * ht || d2 <= ht * ht) col = arc;
+                }
+                sr += GetRValue(col); sg += GetGValue(col); sb += GetBValue(col);
+            }
+            int n = N * N;
+            px[iy * size + ix] = ((uint32_t)(sr / n) << 16) | ((uint32_t)(sg / n) << 8) | (uint32_t)(sb / n);
+        }
+    }
+    HDC md = CreateCompatibleDC(dc);
+    HGDIOBJ old = SelectObject(md, dib);
+    BitBlt(dc, x, y, size, size, md, 0, 0, SRCCOPY);
+    SelectObject(md, old); DeleteDC(md); DeleteObject(dib);
+}
+
+static LRESULT CALLBACK GaugeProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_ERASEBKGND) return 1;
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps; HDC hdc = BeginPaint(h, &ps);
+        RECT rc; GetClientRect(h, &rc);
+        int W = rc.right, H = rc.bottom;
+        HDC mem = CreateCompatibleDC(hdc);
+        HBITMAP bmp = CreateCompatibleBitmap(hdc, W, H);
+        HGDIOBJ old = SelectObject(mem, bmp);
+        FillRect(mem, &rc, GetSysColorBrush(COLOR_BTNFACE));
+
+        int total = g_gTotal < 0 ? 0 : g_gTotal, ref = g_gRef < 0 ? 0 : g_gRef;
+        double frac = total > 0 ? (double)ref / total : 0.0;
+        int size = S(22);
+        DrawRing(mem, 0, (H - size) / 2, size, frac, GetSysColor(COLOR_BTNFACE), RGB(205, 205, 205), RGB(0, 150, 0));
+
+        int pct = total > 0 ? (int)((long long)ref * 100 / total) : 0;        // floor: 100 % only when everything is refreshed
+        std::wstring t = std::to_wstring(pct) + L" %";
+        RECT tr{ size + S(8), 0, W, H };
+        SelectObject(mem, g_fontGauge);
+        SetBkMode(mem, TRANSPARENT);
+        SetTextColor(mem, GetSysColor(COLOR_WINDOWTEXT));
+        DrawTextW(mem, t.c_str(), (int)t.size(), &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+        BitBlt(hdc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void RegisterGauge(HINSTANCE hi) {
+    WNDCLASSEXW wc{ sizeof wc };
+    wc.lpfnWndProc = GaugeProc; wc.hInstance = hi;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"CountdownGauge";
+    RegisterClassExW(&wc);
+}
+
+// refreshed = the countdown has reached its end; ratio is over ALL items (not only the filtered view)
+static void UpdateGauge() {
+    if (!g_gauge) return;
+    int64_t now = NowEpoch();
+    int total = (int)g_items.size(), ref = 0;
+    for (auto& c : g_items) if (now >= c.end()) ++ref;
+    if (ref == g_gRef && total == g_gTotal) return;
+    g_gRef = ref; g_gTotal = total;
+    std::wstring tip = std::to_wstring(ref) + L" / " + std::to_wstring(total) + L" refreshed";
+    wcsncpy_s(g_gaugeTip, _countof(g_gaugeTip), tip.c_str(), _TRUNCATE);
+    if (g_tip) SendMessageW(g_tip, TTM_UPDATE, 0, 0);
+    InvalidateRect(g_gauge, nullptr, FALSE);
+}
+
 // "N items" for what is shown; "N of M items" when the search filter hides some.
 static void UpdateCount() {
     if (!g_count) return;
@@ -395,6 +502,7 @@ static void Rebuild(int64_t selectId = 0) {
     InvalidateRect(g_list, nullptr, TRUE);
     UpdateButtons();
     UpdateCount();
+    UpdateGauge();
 }
 
 // ------------------------------------------------------------ create/edit dialog
@@ -698,6 +806,7 @@ static void Layout() {
     int ly = cy + ch + S(3);
     MoveWindow(g_list, m, ly, W - 2 * m, H - 2 * m - bh - ly, TRUE);
     int y = H - m - bh;
+    if (g_gauge) { int gw = S(110); MoveWindow(g_gauge, W - m - gw, y, gw, bh, TRUE); }   // gauge, bottom right
     MoveWindow(g_btnNew,  m,                 y, bw, bh, TRUE);
     MoveWindow(g_btnEdit, m + (bw + m),      y, bw, bh, TRUE);
     MoveWindow(g_btnDel,  m + 2 * (bw + m),  y, bw, bh, TRUE);
@@ -754,6 +863,7 @@ static void OnTick() {
     }
     if (visible)
         for (int row = 0; row < (int)g_view.size(); ++row) RefreshRow(row, now);
+    UpdateGauge();
 }
 
 // --------------------------------------------------------------------- main proc
@@ -785,6 +895,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_btnNew  = Ctl(hwnd, L"BUTTON", L"New",    WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 10, 10, ID_BTN_NEW);
         g_btnEdit = Ctl(hwnd, L"BUTTON", L"Rename", WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 10, 10, ID_BTN_EDIT);
         g_btnDel  = Ctl(hwnd, L"BUTTON", L"Delete", WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 10, 10, ID_BTN_DEL);
+        g_gauge = CreateWindowExW(0, L"CountdownGauge", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd, nullptr, g_hInst, nullptr);
+        g_tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+                                CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, g_hInst, nullptr);
+        {   // hover tooltip, text supplied through TTN_GETDISPINFO ("14 / 30 refreshed")
+            TOOLINFOW ti{}; ti.cbSize = sizeof ti;
+            ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+            ti.hwnd = hwnd; ti.uId = (UINT_PTR)g_gauge; ti.lpszText = LPSTR_TEXTCALLBACKW;
+            SendMessageW(g_tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+            SendMessageW(g_tip, TTM_SETDELAYTIME, TTDT_INITIAL, 100);
+        }
         TrayAdd();
         Rebuild();
         SetTimer(hwnd, TICK_ID, 250, nullptr);
@@ -828,6 +948,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_NOTIFY: {
         NMHDR* nh = (NMHDR*)lp;
+        if (nh->code == TTN_GETDISPINFOW) { ((NMTTDISPINFOW*)lp)->lpszText = g_gaugeTip; return 0; }
         if (nh->hwndFrom != g_list) break;
         switch (nh->code) {
         case NM_CUSTOMDRAW: {
@@ -916,12 +1037,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nShow) {
     SetProcessDPIAware();
     HDC sdc = GetDC(nullptr); g_dpi = (UINT)GetDeviceCaps(sdc, LOGPIXELSX); ReleaseDC(nullptr, sdc);
 
-    INITCOMMONCONTROLSEX icc{ sizeof icc, ICC_LISTVIEW_CLASSES | ICC_DATE_CLASSES | ICC_UPDOWN_CLASS };
+    INITCOMMONCONTROLSEX icc{ sizeof icc, ICC_LISTVIEW_CLASSES | ICC_DATE_CLASSES | ICC_UPDOWN_CLASS | ICC_BAR_CLASSES };
     InitCommonControlsEx(&icc);
 
     NONCLIENTMETRICSW ncm{}; ncm.cbSize = sizeof ncm;
     SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0);
     g_font = CreateFontIndirectW(&ncm.lfMessageFont);
+    LOGFONTW gf = ncm.lfMessageFont; gf.lfWeight = FW_BOLD; gf.lfHeight = gf.lfHeight * 13 / 10;     // bigger, bold % figure
+    g_fontGauge = CreateFontIndirectW(&gf);
+    RegisterGauge(hInst);
 
     if (!DbOpen()) {
         MessageBoxW(nullptr, L"Could not open the SQLite database in %APPDATA%\\CountdownWidget.", kAppName, MB_ICONERROR);
