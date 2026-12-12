@@ -83,6 +83,7 @@ static std::vector<Countdown> g_items;
 static HINSTANCE g_hInst;
 static HWND      g_hwnd, g_list, g_search, g_count, g_btnNew, g_btnEdit, g_btnDel;
 static std::wstring g_filter;          // lower-cased search text
+static int g_hotRow = -1;               // list row under the mouse (hover highlight), -1 = none
 static std::vector<int> g_view;        // list row -> index in g_items (rows hidden by the filter are absent)
 static HFONT     g_font, g_fontGauge;
 static HWND      g_gauge, g_tip;                 // circular gauge (bottom right) and its tooltip
@@ -479,6 +480,7 @@ static void Rebuild(int64_t selectId = 0) {
     int sel = -1;
     SendMessageW(g_list, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(g_list);
+    g_hotRow = -1;
     g_view.clear();
     for (size_t i = 0; i < g_items.size(); ++i) if (Matches(g_items[i])) g_view.push_back((int)i);
     for (int row = 0; row < (int)g_view.size(); ++row) {
@@ -693,6 +695,32 @@ static void DeleteSelected() {
     Rebuild();
 }
 
+static const COLORREF kHotBg = RGB(229, 241, 251);     // subtle hover tint
+
+// Background of a cell that is painted by hand: hover tint on the hot row, otherwise the normal window colour.
+static void FillCell(HDC dc, const RECT& r, int row) {
+    bool sel = (ListView_GetItemState(g_list, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+    if (row == g_hotRow && !sel) {
+        HBRUSH b = CreateSolidBrush(kHotBg); FillRect(dc, &r, b); DeleteObject(b);
+    } else {
+        FillRect(dc, &r, GetSysColorBrush(COLOR_WINDOW));
+    }
+}
+
+// The themed list view does not apply a custom background to its normal text cells, so on the hovered row
+// those cells are painted by hand: tinted background + the same text.
+static void DrawHotCell(HDC dc, int row, int sub, COLORREF textCol) {
+    RECT r;
+    if (!ListView_GetSubItemRect(g_list, row, sub, LVIR_BOUNDS, &r)) return;
+    HBRUSH b = CreateSolidBrush(kHotBg); FillRect(dc, &r, b); DeleteObject(b);
+    wchar_t buf[256]; buf[0] = 0;
+    ListView_GetItemText(g_list, row, sub, buf, 256);
+    RECT tr = r; tr.left += S(6); tr.right -= S(6);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, textCol == CLR_INVALID ? GetSysColor(COLOR_WINDOWTEXT) : textCol);
+    DrawTextW(dc, buf, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
 // Restart a countdown now, for exactly 7 days. Notification flags are cleared so the alerts fire again.
 static void ResetItem(int row) {
     int i = ListToItem(row);
@@ -710,7 +738,9 @@ static void ResetItem(int row) {
 static void DrawResetButton(HDC dc, int item) {
     RECT cell;
     if (!ListView_GetSubItemRect(g_list, item, COL_RESET, LVIR_BOUNDS, &cell)) return;
-    FillRect(dc, &cell, GetSysColorBrush(COLOR_WINDOW));
+    RECT lc; GetClientRect(g_list, &lc);
+    RECT fillR = cell; fillR.right = std::max(cell.right, lc.right);       // include the spare strip after the last column
+    FillCell(dc, fillR, item);
     RECT b = cell; InflateRect(&b, -S(4), -S(2));
     DrawFrameControl(dc, &b, DFC_BUTTON, DFCS_BUTTONPUSH);
     HGDIOBJ old = SelectObject(dc, g_font);
@@ -726,7 +756,7 @@ static void DrawToggle(HDC dc, int item) {
     if (idx < 0) return;
     RECT cell;
     if (!ListView_GetSubItemRect(g_list, item, COL_TOGGLE, LVIR_LABEL, &cell)) return;
-    FillRect(dc, &cell, GetSysColorBrush(COLOR_WINDOW));
+    FillCell(dc, cell, item);
     int side = S(15);
     RECT b{ cell.left + ((cell.right - cell.left) - side) / 2, cell.top + ((cell.bottom - cell.top) - side) / 2, 0, 0 };
     b.right = b.left + side; b.bottom = b.top + side;
@@ -822,6 +852,44 @@ static void Layout() {
     ListView_SetColumnWidth(g_list, COL_RESET, cr);
 }
 
+// ---- hover highlight: a subclass of the list view tracks which row is under the mouse
+static void SetHotRow(int row) {
+    if (row == g_hotRow) return;
+    int old = g_hotRow;
+    g_hotRow = row;
+    if (old >= 0) ListView_RedrawItems(g_list, old, old);
+    if (row >= 0) ListView_RedrawItems(g_list, row, row);
+}
+static int RowAt(HWND list, int x, int y) {
+    LVHITTESTINFO ht{}; ht.pt.x = x; ht.pt.y = y;
+    ListView_SubItemHitTest(list, &ht);
+    return ht.iItem;
+}
+static LRESULT CALLBACK ListSub(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR) {
+    switch (m) {
+    case WM_MOUSEMOVE: {
+        TRACKMOUSEEVENT t{ sizeof t, TME_LEAVE, h, 0 };
+        TrackMouseEvent(&t);
+        SetHotRow(RowAt(h, GET_X_LPARAM(l), GET_Y_LPARAM(l)));
+        break;
+    }
+    case WM_MOUSELEAVE:
+        SetHotRow(-1);
+        break;
+    case WM_MOUSEWHEEL:
+    case WM_VSCROLL: {                                  // rows move under a still mouse
+        LRESULT r = DefSubclassProc(h, m, w, l);
+        POINT p; GetCursorPos(&p); ScreenToClient(h, &p);
+        SetHotRow(RowAt(h, p.x, p.y));
+        return r;
+    }
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(h, ListSub, id);
+        break;
+    }
+    return DefSubclassProc(h, m, w, l);
+}
+
 static void OnSearchChanged() {
     wchar_t buf[256]; GetWindowTextW(g_search, buf, 256);
     g_filter = Lower(buf);
@@ -886,6 +954,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                  0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)ID_LIST, g_hInst, nullptr);
         SendMessageW(g_list, WM_SETFONT, (WPARAM)g_font, TRUE);
         ListView_SetExtendedListViewStyle(g_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+        SetWindowSubclass(g_list, ListSub, 1, 0);
         const wchar_t* heads[COL_COUNT] = { L"", L"Label", L"Start", L"Ends", L"Remaining", L"" };
         for (int i = 0; i < COL_COUNT; ++i) {
             LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
@@ -961,6 +1030,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (cd->iSubItem == COL_TOGGLE) { DrawToggle(cd->nmcd.hdc, (int)i); return CDRF_SKIPDEFAULT; }
                 if (cd->iSubItem == COL_RESET)  { DrawResetButton(cd->nmcd.hdc, (int)i); return CDRF_SKIPDEFAULT; }
                 COLORREF col = RowColor(ListToItem(i));
+                if (i == g_hotRow && !(cd->nmcd.uItemState & CDIS_SELECTED)) {                        // hover highlight
+                    DrawHotCell(cd->nmcd.hdc, i, cd->iSubItem, col);
+                    return CDRF_SKIPDEFAULT;
+                }
                 if (col != CLR_INVALID) cd->clrText = col;
                 return CDRF_NEWFONT;
             }
