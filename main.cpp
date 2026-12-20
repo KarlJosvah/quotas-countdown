@@ -60,8 +60,8 @@ enum : int { ID_LIST = 100, ID_BTN_NEW, ID_BTN_EDIT, ID_BTN_DEL, ID_SEARCH,
 #endif
 enum : UINT { WM_TRAY = WM_APP + 1, WM_SHOWAPP = WM_APP + 2 };
 static const UINT_PTR TICK_ID = 1;
-// list columns: [toggle] [label] [start] [ends] [remaining] [reset button]
-enum : int { COL_TOGGLE = 0, COL_LABEL, COL_START, COL_END, COL_REMAIN, COL_RESET, COL_COUNT };
+// list columns: [toggle] [toggle 2] [label] [start] [ends] [remaining] [reset button]
+enum : int { COL_TOGGLE = 0, COL_TOGGLE2, COL_LABEL, COL_START, COL_END, COL_REMAIN, COL_RESET, COL_COUNT };
 static const int64_t  RESET_SECONDS = 7LL * 86400;      // Reset restarts the countdown with exactly 7 days
 static const int64_t  EPOCH_DIFF = 11644473600LL;   // 1601 -> 1970 in seconds
 
@@ -73,6 +73,7 @@ struct Countdown {
     int64_t      duration = 0;   // seconds
     bool         n30 = false, n15 = false, n0 = false;   // notifications already sent
     bool         checked = false;                         // the per-row boolean toggle (default false)
+    bool         checked2 = false;                        // second toggle: recolours the row text (default false)
     std::wstring shown;          // text currently displayed in the "Remaining" cell
     int64_t end() const { return start + duration; }
 };
@@ -159,17 +160,19 @@ static bool DbOpen() {
            " n30 INTEGER NOT NULL DEFAULT 0,"
            " n15 INTEGER NOT NULL DEFAULT 0,"
            " n0  INTEGER NOT NULL DEFAULT 0,"
-           " checked INTEGER NOT NULL DEFAULT 0);"
+           " checked INTEGER NOT NULL DEFAULT 0,"
+           " checked2 INTEGER NOT NULL DEFAULT 0);"
            "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value INTEGER);");
     // databases created by an older version lack the column; this fails harmlessly if it already exists
     DbExec("ALTER TABLE timers ADD COLUMN checked INTEGER NOT NULL DEFAULT 0;");
+    DbExec("ALTER TABLE timers ADD COLUMN checked2 INTEGER NOT NULL DEFAULT 0;");
     return true;
 }
 
 static void DbLoad() {
     g_items.clear();
     sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare16_v2(g_db, L"SELECT id,label,start,duration,n30,n15,n0,checked FROM timers", -1, &st, nullptr) == SQLITE_OK) {
+    if (sqlite3_prepare16_v2(g_db, L"SELECT id,label,start,duration,n30,n15,n0,checked,checked2 FROM timers", -1, &st, nullptr) == SQLITE_OK) {
         while (sqlite3_step(st) == SQLITE_ROW) {
             Countdown c;
             c.id = sqlite3_column_int64(st, 0);
@@ -181,6 +184,7 @@ static void DbLoad() {
             c.n15 = sqlite3_column_int(st, 5) != 0;
             c.n0  = sqlite3_column_int(st, 6) != 0;
             c.checked = sqlite3_column_int(st, 7) != 0;
+            c.checked2 = sqlite3_column_int(st, 8) != 0;
             g_items.push_back(std::move(c));
         }
     }
@@ -217,6 +221,15 @@ static void DbUpdateFlags(const Countdown& c) {
         sqlite3_bind_int(st, 2, c.n15);
         sqlite3_bind_int(st, 3, c.n0);
         sqlite3_bind_int64(st, 4, c.id);
+        sqlite3_step(st);
+    }
+    sqlite3_finalize(st);
+}
+static void DbUpdateChecked2(const Countdown& c) {
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare16_v2(g_db, L"UPDATE timers SET checked2=? WHERE id=?", -1, &st, nullptr) == SQLITE_OK) {
+        sqlite3_bind_int(st, 1, c.checked2);
+        sqlite3_bind_int64(st, 2, c.id);
         sqlite3_step(st);
     }
     sqlite3_finalize(st);
@@ -751,34 +764,35 @@ static void DrawResetButton(HDC dc, int item) {
 }
 
 // Paint the boolean toggle (a check box) in the first column.
-static void DrawToggle(HDC dc, int item) {
+static void DrawToggle(HDC dc, int item, int col) {
     int idx = ListToItem(item);
     if (idx < 0) return;
     RECT cell;
-    if (!ListView_GetSubItemRect(g_list, item, COL_TOGGLE, LVIR_LABEL, &cell)) return;
+    if (!ListView_GetSubItemRect(g_list, item, col, col == COL_TOGGLE ? LVIR_LABEL : LVIR_BOUNDS, &cell)) return;
     FillCell(dc, cell, item);
     int side = S(15);
     RECT b{ cell.left + ((cell.right - cell.left) - side) / 2, cell.top + ((cell.bottom - cell.top) - side) / 2, 0, 0 };
     b.right = b.left + side; b.bottom = b.top + side;
-    DrawFrameControl(dc, &b, DFC_BUTTON, DFCS_BUTTONCHECK | (g_items[idx].checked ? DFCS_CHECKED : 0));
+    DrawFrameControl(dc, &b, DFC_BUTTON, DFCS_BUTTONCHECK | ((col == COL_TOGGLE ? g_items[idx].checked : g_items[idx].checked2) ? DFCS_CHECKED : 0));
 }
 
-static void ToggleItem(int row) {
+static void ToggleItem(int row, int col) {
     int i = ListToItem(row);
     if (i < 0) return;
-    g_items[i].checked = !g_items[i].checked;
-    DbUpdateChecked(g_items[i]);
+    if (col == COL_TOGGLE) { g_items[i].checked  = !g_items[i].checked;  DbUpdateChecked(g_items[i]); }
+    else                   { g_items[i].checked2 = !g_items[i].checked2; DbUpdateChecked2(g_items[i]); }
     ListView_RedrawItems(g_list, row, row);
 }
 
 static COLORREF RowColor(int i) {   // i = index in g_items; CLR_INVALID = leave default colour
     if (i < 0 || i >= (int)g_items.size()) return CLR_INVALID;
     int64_t now = NowEpoch(), rem = g_items[i].end() - now;
+    const COLORREF kGreen = RGB(0, 150, 0), kOrange = RGB(210, 100, 0), kYellow = RGB(214, 168, 0);
     if (now < g_items[i].start) return RGB(120, 120, 120);
-    if (rem <= 0)               return RGB(0, 150, 0);      // refreshed = green
-    if (rem <= 15 * 60)         return RGB(210, 100, 0);
-    if (rem <= 30 * 60)         return RGB(214, 168, 0);    // within 30 min = yellow
-    return CLR_INVALID;
+    if (rem <= 0)               return g_items[i].checked2 ? kOrange : kGreen;   // refreshed: green -> orange when marked
+    if (rem <= 15 * 60)         return kOrange;
+    if (rem <= 30 * 60)         return kYellow;                                  // within 30 min = yellow
+    return g_items[i].checked2 ? kYellow : CLR_INVALID;                          // normal (black): yellow when marked
 }
 
 // ------------------------------------------------------------- window helpers
@@ -842,9 +856,10 @@ static void Layout() {
     MoveWindow(g_btnDel,  m + 2 * (bw + m),  y, bw, bh, TRUE);
 
     int ct = S(34), cr = S(90);                        // fixed-width toggle (left) and Reset (right) columns
-    int total = W - 2 * m - S(6) - GetSystemMetrics(SM_CXVSCROLL) - ct - cr;
+    int total = W - 2 * m - S(6) - GetSystemMetrics(SM_CXVSCROLL) - 2 * ct - cr;
     int c0 = total * 28 / 100, c1 = total * 22 / 100, c2 = total * 22 / 100;
     ListView_SetColumnWidth(g_list, COL_TOGGLE, ct);
+    ListView_SetColumnWidth(g_list, COL_TOGGLE2, ct);
     ListView_SetColumnWidth(g_list, COL_LABEL, c0);
     ListView_SetColumnWidth(g_list, COL_START, c1);
     ListView_SetColumnWidth(g_list, COL_END, c2);
@@ -955,7 +970,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g_list, WM_SETFONT, (WPARAM)g_font, TRUE);
         ListView_SetExtendedListViewStyle(g_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
         SetWindowSubclass(g_list, ListSub, 1, 0);
-        const wchar_t* heads[COL_COUNT] = { L"", L"Label", L"Start", L"Ends", L"Remaining", L"" };
+        const wchar_t* heads[COL_COUNT] = { L"", L"", L"Label", L"Start", L"Ends", L"Remaining", L"" };
         for (int i = 0; i < COL_COUNT; ++i) {
             LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
             col.pszText = (LPWSTR)heads[i]; col.cx = S(100); col.iSubItem = i;
@@ -1027,7 +1042,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             case CDDS_ITEMPREPAINT: return CDRF_NOTIFYSUBITEMDRAW;
             case CDDS_ITEMPREPAINT | CDDS_SUBITEM: {
                 int i = (int)cd->nmcd.dwItemSpec;                    // list row
-                if (cd->iSubItem == COL_TOGGLE) { DrawToggle(cd->nmcd.hdc, (int)i); return CDRF_SKIPDEFAULT; }
+                if (cd->iSubItem == COL_TOGGLE || cd->iSubItem == COL_TOGGLE2) { DrawToggle(cd->nmcd.hdc, (int)i, cd->iSubItem); return CDRF_SKIPDEFAULT; }
                 if (cd->iSubItem == COL_RESET)  { DrawResetButton(cd->nmcd.hdc, (int)i); return CDRF_SKIPDEFAULT; }
                 COLORREF col = RowColor(ListToItem(i));
                 if (i == g_hotRow && !(cd->nmcd.uItemState & CDIS_SELECTED)) {                        // hover highlight
@@ -1044,14 +1059,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             LVHITTESTINFO ht{}; ht.pt = ((NMITEMACTIVATE*)lp)->ptAction;
             ListView_SubItemHitTest(g_list, &ht);
             if (ht.iItem >= 0 && ht.iSubItem == COL_RESET)  ResetItem(ht.iItem);
-            if (ht.iItem >= 0 && ht.iSubItem == COL_TOGGLE) ToggleItem(ht.iItem);
+            if (ht.iItem >= 0 && (ht.iSubItem == COL_TOGGLE || ht.iSubItem == COL_TOGGLE2)) ToggleItem(ht.iItem, ht.iSubItem);
             return 0;
         }
         case LVN_ITEMCHANGED: UpdateButtons(); return 0;
         case NM_DBLCLK: {
             LVHITTESTINFO ht{}; ht.pt = ((NMITEMACTIVATE*)lp)->ptAction;
             ListView_SubItemHitTest(g_list, &ht);
-            if (ht.iItem >= 0 && ht.iSubItem != COL_RESET && ht.iSubItem != COL_TOGGLE) EditCountdown();   // button cells must not open rename
+            if (ht.iItem >= 0 && ht.iSubItem != COL_RESET && ht.iSubItem != COL_TOGGLE && ht.iSubItem != COL_TOGGLE2) EditCountdown();   // button cells must not open rename
             return 0;
         }
         case NM_RCLICK: {
