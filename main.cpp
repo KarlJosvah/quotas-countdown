@@ -87,9 +87,13 @@ static std::wstring g_filter;          // lower-cased search text
 static int g_hotRow = -1;               // list row under the mouse (hover highlight), -1 = none
 static std::vector<int> g_view;        // list row -> index in g_items (rows hidden by the filter are absent)
 static HFONT     g_font, g_fontGauge;
-static HWND      g_gauge, g_tip;                 // circular gauge (bottom right) and its tooltip
-static int       g_gRef = -1, g_gTotal = -1;     // cached stats: refreshed / total
-static wchar_t   g_gaugeTip[64];
+struct GaugeData {                               // state of one ring gauge
+    int ref = -1, total = -1;                    // cached stats: refreshed / total
+    COLORREF arc = RGB(0, 150, 0);               // fill colour
+    wchar_t tip[96] = {};                        // tooltip text
+};
+static HWND      g_gauge, g_gauge2, g_tip;       // gauge 1 (all items, green) / gauge 2 (marked items excluded, orange)
+static GaugeData g_gd1, g_gd2;
 static HICON     g_iconBig, g_iconSmall;
 static NOTIFYICONDATAW g_nid;
 static bool      g_topmost = false;
@@ -432,10 +436,12 @@ static LRESULT CALLBACK GaugeProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         HGDIOBJ old = SelectObject(mem, bmp);
         FillRect(mem, &rc, GetSysColorBrush(COLOR_BTNFACE));
 
-        int total = g_gTotal < 0 ? 0 : g_gTotal, ref = g_gRef < 0 ? 0 : g_gRef;
+        GaugeData* gd = (GaugeData*)GetWindowLongPtrW(h, GWLP_USERDATA);
+        int total = (gd && gd->total > 0) ? gd->total : 0, ref = (gd && gd->ref > 0) ? gd->ref : 0;
+        COLORREF arcCol = gd ? gd->arc : RGB(0, 150, 0);
         double frac = total > 0 ? (double)ref / total : 0.0;
         int size = S(22);
-        DrawRing(mem, 0, (H - size) / 2, size, frac, GetSysColor(COLOR_BTNFACE), RGB(205, 205, 205), RGB(0, 150, 0));
+        DrawRing(mem, 0, (H - size) / 2, size, frac, GetSysColor(COLOR_BTNFACE), RGB(205, 205, 205), arcCol);
 
         int pct = total > 0 ? (int)((long long)ref * 100 / total) : 0;        // floor: 100 % only when everything is refreshed
         std::wstring t = std::to_wstring(pct) + L" %";
@@ -461,18 +467,29 @@ static void RegisterGauge(HINSTANCE hi) {
     RegisterClassExW(&wc);
 }
 
-// refreshed = the countdown has reached its end; ratio is over ALL items (not only the filtered view)
-static void UpdateGauge() {
-    if (!g_gauge) return;
-    int64_t now = NowEpoch();
-    int total = (int)g_items.size(), ref = 0;
-    for (auto& c : g_items) if (now >= c.end()) ++ref;
-    if (ref == g_gRef && total == g_gTotal) return;
-    g_gRef = ref; g_gTotal = total;
-    std::wstring tip = std::to_wstring(ref) + L" / " + std::to_wstring(total) + L" refreshed";
-    wcsncpy_s(g_gaugeTip, _countof(g_gaugeTip), tip.c_str(), _TRUNCATE);
+static void SetGauge(HWND g, GaugeData& gd, int ref, int total, const wchar_t* suffix) {
+    if (ref == gd.ref && total == gd.total) return;
+    gd.ref = ref; gd.total = total;
+    std::wstring tip = std::to_wstring(ref) + L" / " + std::to_wstring(total) + L" refreshed" + suffix;
+    wcsncpy_s(gd.tip, _countof(gd.tip), tip.c_str(), _TRUNCATE);
     if (g_tip) SendMessageW(g_tip, TTM_UPDATE, 0, 0);
-    InvalidateRect(g_gauge, nullptr, FALSE);
+    InvalidateRect(g, nullptr, FALSE);
+}
+
+// refreshed = the countdown has reached its end.
+//   gauge 1: over ALL items (not only the filtered view)
+//   gauge 2: same ratio, but items whose second checkbox is ticked are left out of both numbers
+static void UpdateGauge() {
+    if (!g_gauge || !g_gauge2) return;
+    int64_t now = NowEpoch();
+    int total = (int)g_items.size(), ref = 0, total2 = 0, ref2 = 0;
+    for (auto& c : g_items) {
+        bool done = now >= c.end();
+        if (done) ++ref;
+        if (!c.checked2) { ++total2; if (done) ++ref2; }
+    }
+    SetGauge(g_gauge,  g_gd1, ref,  total,  L"");
+    SetGauge(g_gauge2, g_gd2, ref2, total2, L" (marked items excluded)");
 }
 
 // "N items" for what is shown; "N of M items" when the search filter hides some.
@@ -780,7 +797,7 @@ static void ToggleItem(int row, int col) {
     int i = ListToItem(row);
     if (i < 0) return;
     if (col == COL_TOGGLE) { g_items[i].checked  = !g_items[i].checked;  DbUpdateChecked(g_items[i]); }
-    else                   { g_items[i].checked2 = !g_items[i].checked2; DbUpdateChecked2(g_items[i]); }
+    else                   { g_items[i].checked2 = !g_items[i].checked2; DbUpdateChecked2(g_items[i]); UpdateGauge(); }
     ListView_RedrawItems(g_list, row, row);
 }
 
@@ -850,7 +867,11 @@ static void Layout() {
     int ly = cy + ch + S(3);
     MoveWindow(g_list, m, ly, W - 2 * m, H - 2 * m - bh - ly, TRUE);
     int y = H - m - bh;
-    if (g_gauge) { int gw = S(110); MoveWindow(g_gauge, W - m - gw, y, gw, bh, TRUE); }   // gauge, bottom right
+    if (g_gauge && g_gauge2) {                                       // gauges, bottom right
+        int gw = S(100);
+        MoveWindow(g_gauge,  W - m - gw,      y, gw, bh, TRUE);
+        MoveWindow(g_gauge2, W - m - 2 * gw,  y, gw, bh, TRUE);      // second one on the left of the first
+    }
     MoveWindow(g_btnNew,  m,                 y, bw, bh, TRUE);
     MoveWindow(g_btnEdit, m + (bw + m),      y, bw, bh, TRUE);
     MoveWindow(g_btnDel,  m + 2 * (bw + m),  y, bw, bh, TRUE);
@@ -979,16 +1000,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_btnNew  = Ctl(hwnd, L"BUTTON", L"New",    WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 10, 10, ID_BTN_NEW);
         g_btnEdit = Ctl(hwnd, L"BUTTON", L"Rename", WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 10, 10, ID_BTN_EDIT);
         g_btnDel  = Ctl(hwnd, L"BUTTON", L"Delete", WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 10, 10, ID_BTN_DEL);
-        g_gauge = CreateWindowExW(0, L"CountdownGauge", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd, nullptr, g_hInst, nullptr);
+        g_gd1.arc = RGB(0, 150, 0);          // gauge 1: green
+        g_gd2.arc = RGB(245, 130, 0);        // gauge 2: orange
+        g_gauge  = CreateWindowExW(0, L"CountdownGauge", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd, nullptr, g_hInst, nullptr);
+        g_gauge2 = CreateWindowExW(0, L"CountdownGauge", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, hwnd, nullptr, g_hInst, nullptr);
+        SetWindowLongPtrW(g_gauge,  GWLP_USERDATA, (LONG_PTR)&g_gd1);
+        SetWindowLongPtrW(g_gauge2, GWLP_USERDATA, (LONG_PTR)&g_gd2);
         g_tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
                                 CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, g_hInst, nullptr);
-        {   // hover tooltip, text supplied through TTN_GETDISPINFO ("14 / 30 refreshed")
+        for (HWND g : { g_gauge, g_gauge2 }) {   // hover tooltips, text supplied through TTN_GETDISPINFO
             TOOLINFOW ti{}; ti.cbSize = sizeof ti;
             ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
-            ti.hwnd = hwnd; ti.uId = (UINT_PTR)g_gauge; ti.lpszText = LPSTR_TEXTCALLBACKW;
+            ti.hwnd = hwnd; ti.uId = (UINT_PTR)g; ti.lpszText = LPSTR_TEXTCALLBACKW;
             SendMessageW(g_tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
-            SendMessageW(g_tip, TTM_SETDELAYTIME, TTDT_INITIAL, 100);
         }
+        SendMessageW(g_tip, TTM_SETDELAYTIME, TTDT_INITIAL, 100);
         TrayAdd();
         Rebuild();
         SetTimer(hwnd, TICK_ID, 250, nullptr);
@@ -1032,7 +1058,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_NOTIFY: {
         NMHDR* nh = (NMHDR*)lp;
-        if (nh->code == TTN_GETDISPINFOW) { ((NMTTDISPINFOW*)lp)->lpszText = g_gaugeTip; return 0; }
+        if (nh->code == TTN_GETDISPINFOW) {                       // idFrom = the gauge window the tooltip is for
+            GaugeData* gd = (GaugeData*)GetWindowLongPtrW((HWND)nh->idFrom, GWLP_USERDATA);
+            if (gd) ((NMTTDISPINFOW*)lp)->lpszText = gd->tip;
+            return 0;
+        }
         if (nh->hwndFrom != g_list) break;
         switch (nh->code) {
         case NM_CUSTOMDRAW: {
