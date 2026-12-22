@@ -478,18 +478,18 @@ static void SetGauge(HWND g, GaugeData& gd, int ref, int total, const wchar_t* s
 
 // refreshed = the countdown has reached its end.
 //   gauge 1: over ALL items (not only the filtered view)
-//   gauge 2: same ratio, but items whose second checkbox is ticked are left out of both numbers
+//   gauge 2: same total, but an item whose second checkbox is ticked counts as NOT refreshed, even if it is
 static void UpdateGauge() {
     if (!g_gauge || !g_gauge2) return;
     int64_t now = NowEpoch();
-    int total = (int)g_items.size(), ref = 0, total2 = 0, ref2 = 0;
+    int total = (int)g_items.size(), ref = 0, ref2 = 0;
     for (auto& c : g_items) {
         bool done = now >= c.end();
         if (done) ++ref;
-        if (!c.checked2) { ++total2; if (done) ++ref2; }
+        if (done && !c.checked2) ++ref2;
     }
-    SetGauge(g_gauge,  g_gd1, ref,  total,  L"");
-    SetGauge(g_gauge2, g_gd2, ref2, total2, L" (marked items excluded)");
+    SetGauge(g_gauge,  g_gd1, ref,  total, L"");
+    SetGauge(g_gauge2, g_gd2, ref2, total, L" (marked items count as not refreshed)");
 }
 
 // "N items" for what is shown; "N of M items" when the search filter hides some.
